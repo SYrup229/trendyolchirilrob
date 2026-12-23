@@ -7,7 +7,7 @@ from PySide6.QtCore import QModelIndex, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPushButton,
+    QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
     QStackedLayout, QTableView, QTableWidget, QTableWidgetItem, QToolButton,
     QVBoxLayout, QWidget,
 )
@@ -20,7 +20,7 @@ from src.storage.repo import Repo
 from src.ui.models import DictRowsModel
 from src.ui.widgets import (
     PILL_AMBER, PILL_BLUE, PILL_GREEN, PILL_GREY, PILL_INDIGO, PILL_RED, BusyDialog,
-    PillDelegate, TaskRunner, enable_cell_copy, polish_table,
+    PillDelegate, TaskRunner, attach_search_debounce, enable_cell_copy, polish_table,
 )
 
 
@@ -33,6 +33,18 @@ DATE_RANGES: list[tuple[str, int | None]] = [
     (t("Last 1 year"), 365),
     (t("All time"), None),
 ]
+
+# Oblio never deducts these by itself later, so say where to do it by hand.
+_WITHOUT_STOCK_HINT = ("După ce adaugi NIR-ul, descarcă gestiunea în Oblio: "
+                       "Rapoarte → Raport fără descărcare.")
+
+
+def _without_stock_note(result: dict) -> str:
+    """Extra text for a "sent" message when the invoice went out without deducting
+    stock (see send_local_invoice_to_oblio); empty otherwise."""
+    if not result.get("without_stock"):
+        return ""
+    return f"\n\nTrimisă fără descărcare de stoc. {_WITHOUT_STOCK_HINT}"
 
 
 def _status_pill(row: dict) -> tuple[str, str, str] | None:
@@ -176,11 +188,19 @@ class InvoicesView(QWidget):
         self.hide_sent_chk = QCheckBox(t("Hide already-sent invoices"))
         self.hide_sent_chk.toggled.connect(self._render)
 
+        # Order-number lookup. It only finds: "Send all" ignores it (_send_all_visible).
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Caută după numărul comenzii…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(280)
+        self._search_timer = attach_search_debounce(self.search, self._render)
+
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel(t("Show:")))
         filter_row.addWidget(self.range_combo)
         filter_row.addWidget(self.hide_sent_chk)
         filter_row.addStretch(1)
+        filter_row.addWidget(self.search)
 
         # Virtualised model+view — fast even with thousands of invoices.
         def _src(r, role):
@@ -410,8 +430,30 @@ class InvoicesView(QWidget):
         self._all_rows = self.repo.list_invoices()
         self._render()
 
+    def _search_query(self) -> str:
+        """The order number being searched, "" when not searching. Forgives the "#"
+        and spaces that come along when it's copied from Trendyol."""
+        return "".join(self.search.text().split()).strip("#")
+
+    def _clear_search(self) -> None:
+        if not self.search.text():
+            return
+        self.search.clear()
+        self._search_timer.stop()  # re-render now, not after the typing pause
+        self._render()
+
     def _render(self) -> None:
-        days = DATE_RANGES[self.range_combo.currentIndex()][1]
+        # A search looks an order up among all its invoices, old or already sent, so
+        # the date and "hide sent" filters don't apply until it's cleared. Without a
+        # search the query is "", which every order number contains.
+        query = self._search_query()
+        searching = bool(query)
+        self.range_combo.setEnabled(not searching)
+        self.hide_sent_chk.setEnabled(not searching)
+        all_rows = [r for r in self._all_rows if query in (r.get("order_number") or "")]
+        hide_sent = self.hide_sent_chk.isChecked() and not searching
+
+        days = None if searching else DATE_RANGES[self.range_combo.currentIndex()][1]
         cutoff_iso: str | None = None
         if days is not None:
             cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
@@ -446,25 +488,25 @@ class InvoicesView(QWidget):
         # Optional clutter filter: hide rows already sent to Oblio (done, nothing
         # left to do with them). Off by default.
         def passes_sent_filter(r: dict) -> bool:
-            if not self.hide_sent_chk.isChecked():
+            if not hide_sent:
                 return True
             return not (r.get("oblio_link") or "").strip()
 
         rows = [
-            r for r in self._all_rows
+            r for r in all_rows
             if in_range(r) and is_invoiceable(r) and not_externally_invoiced(r)
             and passes_sent_filter(r)
         ]
         self._visible_rows = rows
-        hidden_off_status = sum(1 for r in self._all_rows if not is_invoiceable(r))
+        hidden_off_status = sum(1 for r in all_rows if not is_invoiceable(r))
         hidden_external = sum(
-            1 for r in self._all_rows
+            1 for r in all_rows
             if is_invoiceable(r) and not not_externally_invoiced(r)
         )
         n_sent = sum(1 for r in rows if (r.get("oblio_link") or "").strip())
         n_unsent = len(rows) - n_sent
         hidden_by_sent_filter = sum(
-            1 for r in self._all_rows
+            1 for r in all_rows
             if in_range(r) and is_invoiceable(r) and not_externally_invoiced(r)
             and not passes_sent_filter(r)
         )
@@ -485,10 +527,13 @@ class InvoicesView(QWidget):
 
         if rows:
             self._table_stack.setCurrentIndex(0)
+        elif searching:
+            self.empty_label.setText(f"Nicio factură găsită pentru comanda „{query}”.")
+            self._table_stack.setCurrentIndex(1)
         else:
             self.empty_label.setText(
                 "Toate facturile din perioadă au fost trimise ✓"
-                if self.hide_sent_chk.isChecked() and n_sent == 0 and hidden_by_sent_filter > 0
+                if hide_sent and n_sent == 0 and hidden_by_sent_filter > 0
                 else "Nicio factură de afișat pentru filtrele curente."
             )
             self._table_stack.setCurrentIndex(1)
@@ -556,6 +601,9 @@ class InvoicesView(QWidget):
         """Enter select-mode with every unsent visible invoice PRE-CHECKED, so the
         user can uncheck stragglers before hitting the green Send. Same review
         flow as 'Trimite mai multe facturi', just starting from all-selected."""
+        # A search never narrows what gets sent: back to the full list first, so
+        # everything about to be pre-checked is also on screen.
+        self._clear_search()
         unsent = [r for r in self._visible_rows if not r.get("oblio_link")]
         if not unsent:
             QMessageBox.information(self, "Nimic de trimis",
@@ -583,7 +631,8 @@ class InvoicesView(QWidget):
         def job(progress):
             import time
             from src.services.invoicing import (
-                _TRANSIENT_OBLIO_FRAGMENT, plan_batch_stock, refresh_local_drafts,
+                _TRANSIENT_OBLIO_FRAGMENT, is_stock_shortage, plan_batch_stock,
+                refresh_local_drafts,
             )
             from src.services.sync import build_oblio_client
             client = build_oblio_client(repo)
@@ -598,16 +647,22 @@ class InvoicesView(QWidget):
 
             # Pre-flight: hold back invoices the live Oblio stock can't cover
             # (budgeted across the WHOLE batch, so a product drained mid-batch
-            # is caught up front instead of failing halfway through).
+            # is caught up front instead of failing halfway through). With Settings →
+            # "Trimite facturile și fără stoc în Oblio" on, those go out as well,
+            # without deducting stock (short_ids).
+            send_short = repo.send_without_stock()
             held: list[tuple[str, str]] = []
             warning = None
+            short_ids: set[int] = set()
             to_send = invoice_ids
             if not dry:
                 progress("Verific stocul în Oblio…")
-                to_send, held, warning = plan_batch_stock(repo, client, invoice_ids)
+                to_send, held, warning, short_ids = plan_batch_stock(
+                    repo, client, invoice_ids, send_short=send_short)
 
             n = len(to_send)
             sent = 0
+            without_stock: list[str] = []
             failed: list[tuple[str, str]] = []
             consecutive_429 = 0
             for i, iid in enumerate(to_send, 1):
@@ -615,9 +670,15 @@ class InvoicesView(QWidget):
                 attempts = 0
                 while True:
                     try:
-                        send_local_invoice_to_oblio(repo, iid, client=client, dry_run=dry)
+                        send_local_invoice_to_oblio(repo, iid, client=client, dry_run=dry,
+                                                    use_stock=iid not in short_ids)
                         sent += 1
                         consecutive_429 = 0
+                        if iid in short_ids:
+                            inv = repo.get_invoice(iid) or {}
+                            without_stock.append(
+                                f"{inv.get('series') or ''} {inv.get('number') or ''} "
+                                f"(comanda {inv.get('order_number') or ''})")
                         break
                     except Exception as e:
                         # Oblio's "nu am putut descarca gestiunea" is a transient
@@ -626,6 +687,11 @@ class InvoicesView(QWidget):
                         if _TRANSIENT_OBLIO_FRAGMENT in str(e).lower() and attempts < 2:
                             attempts += 1
                             time.sleep(3.0)
+                            continue
+                        # A real shortage the pre-flight didn't see: next try goes
+                        # out without deducting stock.
+                        if send_short and iid not in short_ids and is_stock_shortage(e):
+                            short_ids.add(iid)
                             continue
                         inv = repo.get_invoice(iid) or {}
                         failed.append((inv.get("number") or str(iid), str(e)))
@@ -646,7 +712,7 @@ class InvoicesView(QWidget):
                     break
                 if i < n:
                     time.sleep(0.35)
-            return sent, failed, held, warning
+            return sent, failed, held, warning, without_stock
 
         dlg = BusyDialog("Trimitere către Oblio", f"Trimitere 0 din {total}…", self)
         runner = TaskRunner(job, self)
@@ -654,11 +720,17 @@ class InvoicesView(QWidget):
 
         def on_done(payload):
             dlg.accept()
-            sent, failed, held, warning = payload
+            sent, failed, held, warning, without_stock = payload
             verb = "DRY-RUN trimise" if dry else "trimise către Oblio"
             msg = f"{sent} {verb}."
             if warning:
                 msg += f"\n\n⚠ {warning}"
+            if without_stock:
+                details = "\n".join(f"  • {n}" for n in without_stock[:10])
+                if len(without_stock) > 10:
+                    details += f"\n  … și încă {len(without_stock) - 10}"
+                msg += (f"\n\n{len(without_stock)} dintre ele fără descărcare de stoc:"
+                        f"\n{details}\n{_WITHOUT_STOCK_HINT}")
             if held:
                 details = "\n".join(f"  • {n}: {e[:160]}" for n, e in held[:8])
                 msg += (f"\n\n{len(held)} amânate (stoc insuficient în Oblio — "
@@ -701,7 +773,8 @@ class InvoicesView(QWidget):
             return
         dry = self.repo.oblio_dry_run()
         try:
-            send_local_invoice_to_oblio(self.repo, data["id"], dry_run=dry, force_resend=True)
+            result = send_local_invoice_to_oblio(self.repo, data["id"], dry_run=dry,
+                                                 force_resend=True)
         except Exception as e:
             QMessageBox.critical(self, "Retrimitere eșuată", str(e))
             self.refresh()
@@ -714,7 +787,8 @@ class InvoicesView(QWidget):
             QMessageBox.information(
                 self, "Retrimitere reușită",
                 f"Factură nouă emisă: {fresh.get('series') or ''} {fresh.get('number') or ''}.\n"
-                "Link-ul nou a fost trimis către Trendyol (vezi coloana Notificare Trendyol).",
+                "Link-ul nou a fost trimis către Trendyol (vezi coloana Notificare Trendyol)."
+                + _without_stock_note(result),
             )
         self.refresh()
 
@@ -775,9 +849,13 @@ class InvoicesView(QWidget):
             return
         dry = self.repo.oblio_dry_run()
         verb = "DRY-RUN" if dry else "trimite"
+        # Ticks survive a search, so some of them may be off screen right now.
+        off_screen = set(ids) - {r["id"] for r in self._visible_rows}
+        note = (f"\n\n{len(off_screen)} dintre ele nu se văd acum, din cauza căutării."
+                if off_screen and self._search_query() else "")
         ok = QMessageBox.question(
             self, "Confirmă trimiterea",
-            f"Vrei să {verb} {len(ids)} facturi către Oblio?",
+            f"Vrei să {verb} {len(ids)} facturi către Oblio?{note}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -937,7 +1015,7 @@ class LocalInvoiceDialog(QDialog):
         repo = view.repo
         dry = repo.oblio_dry_run()
         try:
-            send_local_invoice_to_oblio(repo, self.invoice_row["id"], dry_run=dry)
+            result = send_local_invoice_to_oblio(repo, self.invoice_row["id"], dry_run=dry)
         except Exception as e:
             # Keep the dialog open — the lines are right here for figuring out
             # what Oblio disliked. The error is also stamped on the row.
@@ -952,7 +1030,8 @@ class LocalInvoiceDialog(QDialog):
         QMessageBox.information(
             self, "Factură emisă",
             f"Factură emisă: {fresh.get('series') or ''} {fresh.get('number') or ''}.\n"
-            "Link-ul a fost trimis către Trendyol (vezi coloana Notificare Trendyol).",
+            "Link-ul a fost trimis către Trendyol (vezi coloana Notificare Trendyol)."
+            + _without_stock_note(result),
         )
         view.refresh()
         self.accept()

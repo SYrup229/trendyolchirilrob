@@ -534,8 +534,9 @@ def _local_invoice_record(preview: InvoicePreview, series: str, number: str,
     }
 
 
-def plan_batch_stock(repo: Repo, client: OblioClient,
-                     invoice_ids: list[int]) -> tuple[list[int], list[tuple[str, str]], str | None]:
+def plan_batch_stock(
+    repo: Repo, client: OblioClient, invoice_ids: list[int], send_short: bool = False,
+) -> tuple[list[int], list[tuple[str, str]], str | None, set[int]]:
     """
     Pre-flight stock check for a batch send.
 
@@ -551,7 +552,13 @@ def plan_batch_stock(repo: Repo, client: OblioClient,
     declared sendable (Oblio remains the authority) and a warning is returned so
     the user KNOWS the guard was off for this run.
 
-    Returns (sendable_ids, held, warning) where held = [(invoice_number, reason)].
+    `send_short=True` (Settings → "Trimite facturile și fără stoc în Oblio") holds
+    nothing back: a short invoice stays sendable and its id is also returned in
+    short_ids, to be issued without deducting stock. It reserves nothing from the
+    budget, because Oblio won't deduct it either.
+
+    Returns (sendable_ids, held, warning, short_ids) where
+    held = [(invoice_number, reason)].
     """
     log = get_app_logger()
     try:
@@ -563,7 +570,7 @@ def plan_batch_stock(repo: Repo, client: OblioClient,
         return list(invoice_ids), [], (
             "Nu am putut verifica stocul înainte de trimitere (Oblio limitează cererile) — "
             "batch-ul s-a trimis FĂRĂ verificare de stoc; eventualele erori de stoc apar la trimitere."
-        )
+        ), set()
 
     # Remaining stock budget, keyed by code and by name (lines may lack a code).
     # Only Marfa products WITH a stock record participate — services and
@@ -608,6 +615,7 @@ def plan_batch_stock(repo: Repo, client: OblioClient,
 
     sendable: list[int] = []
     held: list[tuple[str, str]] = []
+    short_ids: set[int] = set()
     for iid in invoice_ids:
         inv = repo.get_invoice(iid)
         if not inv:
@@ -633,6 +641,12 @@ def plan_batch_stock(repo: Repo, client: OblioClient,
                     + (f" din care {reserved:g} deja alocate facturilor anterioare din batch"
                        if reserved > 0 else "")
                 )
+        if shortages and send_short:
+            log.info("preflight-stock: %s is short, to be issued without stock deduction: %s",
+                     inv.get("number"), "; ".join(shortages))
+            short_ids.add(iid)
+            sendable.append(iid)
+            continue
         if shortages:
             msg = ("Amânată — stoc Oblio insuficient: " + "; ".join(shortages)
                    + ". Adaugă NIR în Oblio și retrimite.")
@@ -649,13 +663,23 @@ def plan_batch_stock(repo: Repo, client: OblioClient,
 
     if held:
         log.info("preflight-stock: holding back %d invoice(s) for insufficient stock", len(held))
-    return sendable, held, None
+    return sendable, held, None, short_ids
 
 
 # Oblio-side transient failure: the backend sometimes cannot load the gestiune
 # while under load and mislabels it as a stock problem. Retryable, unlike a
 # genuine "produsul X nu are stoc suficient" verdict.
 _TRANSIENT_OBLIO_FRAGMENT = "descarca gestiunea"
+
+# Oblio naming a short product: "Produsul X nu are stoc suficient", "Produsele
+# urmatoare nu au stoc suficient: …".
+_SHORTAGE_OBLIO_FRAGMENTS = ("nu are stoc", "nu au stoc")
+
+
+def is_stock_shortage(error: Exception) -> bool:
+    """Whether Oblio refused an invoice because a product is short."""
+    text = str(error).lower()
+    return any(f in text for f in _SHORTAGE_OBLIO_FRAGMENTS)
 
 
 def send_local_invoice_to_oblio(
@@ -664,6 +688,7 @@ def send_local_invoice_to_oblio(
     client: OblioClient | None = None,
     dry_run: bool = False,
     force_resend: bool = False,
+    use_stock: bool | None = None,
 ) -> dict[str, Any]:
     """
     Take an already-existing LOCAL invoice row (i.e. drafted by auto_create_local_invoices)
@@ -682,6 +707,13 @@ def send_local_invoice_to_oblio(
     external-invoice guard: used by the "Resend" button after the user confirms
     they cancelled the previous invoice in Oblio/Trendyol. A NEW Oblio invoice
     (new number) is issued and the row is re-stamped with it.
+
+    `use_stock=False` issues the invoice without deducting stock in Oblio ("fără
+    descărcare de gestiune") and adds `without_stock: True` to the returned dict.
+    The default None deducts as usual, unless Oblio refuses because a product is
+    short and Settings → "Trimite facturile și fără stoc în Oblio" is on: then the
+    invoice is issued again that way. True never switches on its own — the batch
+    send decides, after retrying Oblio's false stock errors.
     """
     log = get_app_logger()
     inv = repo.get_invoice(invoice_id)
@@ -726,6 +758,9 @@ def send_local_invoice_to_oblio(
     except Exception as e:
         repo.record_invoice_send_error(invoice_id, str(e))
         raise
+    if use_stock is False:
+        # Oblio only offers this per document, so it covers every line on it.
+        payload["useStock"] = 0
 
     if dry_run:
         log.warning("DRY-RUN send for invoice %s (order %s): payload=%s",
@@ -736,6 +771,11 @@ def send_local_invoice_to_oblio(
     try:
         response = oblio.create_invoice(payload)
     except Exception as e:
+        if use_stock is None and is_stock_shortage(e) and repo.send_without_stock():
+            log.warning("send: invoice %s is short in Oblio, issuing it without stock "
+                        "deduction: %s", invoice_id, e)
+            return send_local_invoice_to_oblio(repo, invoice_id, client=oblio,
+                                               force_resend=force_resend, use_stock=False)
         log.error("send: Oblio rejected invoice %s: %s", invoice_id, e)
         repo.record_invoice_send_error(invoice_id, str(e))
         raise
@@ -762,6 +802,9 @@ def send_local_invoice_to_oblio(
         except Exception as e:
             log.warning("send: Oblio OK but Trendyol notification failed for invoice %s: %s",
                         invoice_id, e)
+    if use_stock is False:
+        log.info("send: invoice %s was issued WITHOUT stock deduction", invoice_id)
+        return {**response, "without_stock": True}
     return response
 
 

@@ -39,6 +39,7 @@ QPushButton {
 QPushButton:hover { background-color: #334155; }
 QPushButton:pressed { background-color: #0f172a; }
 QPushButton:disabled { color: #64748b; }
+QComboBox:disabled, QCheckBox:disabled { color: #64748b; }
 
 QPushButton#primary {
     background-color: #2563eb;

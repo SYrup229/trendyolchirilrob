@@ -96,6 +96,15 @@ class SettingsView(QWidget):
             "împărțite de Trendyol — părțile lui se facturează separat)."
         )
 
+        self.send_without_stock = QCheckBox(
+            "Trimite facturile și fără stoc în Oblio (fără descărcare de gestiune)")
+        self.send_without_stock.setChecked(repo.send_without_stock())
+        self.send_without_stock.setToolTip(
+            "Bifat: facturile cu produse fără stoc suficient în Oblio nu mai sunt amânate, ci "
+            "se trimit fără să scadă stocul. Celelalte facturi scad stocul ca până acum. "
+            "După ce adaugi NIR-ul, descarcă gestiunea în Oblio: Rapoarte → Raport fără descărcare."
+        )
+
         save_btn = QPushButton(t("Save settings"))
         save_btn.setObjectName("primary")
         save_btn.clicked.connect(self._save)
@@ -113,6 +122,7 @@ class SettingsView(QWidget):
         form.addRow(t("Reg Com / IBAN / phone (optional)"), self.company_extra)
         form.addRow("", self.oblio_dry_run)
         form.addRow("", self.invoice_all_statuses)
+        form.addRow("", self.send_without_stock)
 
         # --- sync buttons ---
         sync_label = QLabel(t("Re-sync data"))
@@ -227,6 +237,7 @@ class SettingsView(QWidget):
         self.company_extra.setText(self.repo.get_setting("company_extra") or "")
         self.oblio_dry_run.setChecked(self.repo.oblio_dry_run())
         self.invoice_all_statuses.setChecked(self.repo.invoice_all_statuses())
+        self.send_without_stock.setChecked(self.repo.send_without_stock())
 
     def _save(self) -> None:
         repo = self.repo
@@ -244,6 +255,7 @@ class SettingsView(QWidget):
         repo.set_setting("oblio_dry_run", "1" if self.oblio_dry_run.isChecked() else "0")
         all_statuses_changed = self.invoice_all_statuses.isChecked() != repo.invoice_all_statuses()
         repo.set_setting("invoice_all_statuses", "1" if self.invoice_all_statuses.isChecked() else "0")
+        repo.set_setting("send_without_stock", "1" if self.send_without_stock.isChecked() else "0")
         if self.poll.value() != prev_poll:
             self.poll_changed.emit()
         if all_statuses_changed:

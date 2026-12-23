@@ -88,6 +88,10 @@ class Repo:
         """Settings → "Facturează comenzile cu orice status" (off by default)."""
         return self.get_setting("invoice_all_statuses", "0") == "1"
 
+    def send_without_stock(self) -> bool:
+        """Settings → "Trimite facturile și fără stoc în Oblio" (off by default)."""
+        return self.get_setting("send_without_stock", "0") == "1"
+
     # ---------- secrets ----------
     def set_trendyol_api_key(self, value: str) -> None: credentials.set_secret("trendyol_api_key", value)
     def set_trendyol_api_secret(self, value: str) -> None: credentials.set_secret("trendyol_api_secret", value)
