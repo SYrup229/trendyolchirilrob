@@ -1,0 +1,75 @@
+name: Build Windows .exe (SmartBill)
+
+# The SmartBill version of the app, built and released separately from the Oblio one
+# (build.yml). Triggers:
+#   - push to main that touches it: smoke build (artifact uploaded, no release)
+#   - tag push sb-v*:               release build (attached to a GitHub Release)
+#   - manual:                       workflow_dispatch from the Actions tab
+on:
+  push:
+    branches: [main]
+    tags: ["sb-v*"]
+    paths:   # not looked at for tags
+      - "trendyol_smartbill/**"
+      - ".github/workflows/build-smartbill.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to create/upload a Release on tag pushes
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: trendyol_smartbill
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: trendyol_smartbill/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # `import app` loads every module, on the Python version the exe is built with.
+      - name: Check that it loads
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m compileall -q src app.py build_exe.py
+          python -c "import app"
+
+      - name: Build executable
+        run: python build_exe.py
+
+      - name: Show dist contents
+        run: Get-ChildItem dist -Recurse | Select-Object FullName, Length
+
+      # continue-on-error: a full artifact-storage quota must never block the
+      # Release step below — the Release upload is separate from Actions storage.
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: TrendyolSmartBill-${{ github.sha }}.exe
+          path: trendyol_smartbill/dist/TrendyolSmartBill.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/sb-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: trendyol_smartbill/dist/TrendyolSmartBill.exe
+          generate_release_notes: true
+          # "Latest" on the releases page stays with the Oblio app.
+          make_latest: false

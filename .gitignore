@@ -10,6 +10,9 @@ venv/
 trendyol_full/build/
 trendyol_full/dist/
 trendyol_full/*.spec
+trendyol_smartbill/build/
+trendyol_smartbill/dist/
+trendyol_smartbill/*.spec
 judet_fix/build/
 judet_fix/dist/
 judet_fix/*.spec
