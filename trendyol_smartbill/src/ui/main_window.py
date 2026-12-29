@@ -234,7 +234,8 @@ class MainWindow(QMainWindow):
             self._mark_dirty(self.invoices_view)
 
     def _on_poll_error(self, msg: str) -> None:
-        self.status.showMessage(f"Eroare poll: {msg}", 8000)
+        # Stays until the next successful poll: until then no new orders come in.
+        self.status.showMessage(f"Eroare poll: {msg}")
 
     # --- nav helpers --------------------------------------------------------
 

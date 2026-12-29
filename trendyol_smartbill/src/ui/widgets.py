@@ -172,6 +172,7 @@ class BusyDialog(QDialog):
 
     def set_message(self, msg: str) -> None:
         self.label.setText(msg)
+        self.adjustSize()  # the text may have more lines than the one before
 
     def reject(self) -> None:
         if self._closable:

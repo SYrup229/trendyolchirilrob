@@ -64,12 +64,12 @@ def sync_trendyol_listings(repo: Repo, progress: Callable[[str], None] | None = 
     Discover Trendyol listings from the seller's order history.
 
     Trendyol International's /product/sellers/{id}/products endpoint is empty for many
-    international sellers, but /order/sellers/{id}/orders returns everything sold with
+    international sellers, but /order/sellers/{id}/v2/orders returns everything sold with
     full line metadata (productCode, sku, stockCode, productName). We build the listing
     catalog from there, upserting by stable keys so mappings survive re-syncs.
 
     Walks the orders endpoint in fixed WEEKLY windows for the past 24 months — without
-    explicit date ranges, Trendyol caps the result set to the last ~14 days (~2k rows),
+    explicit date ranges, Trendyol caps the result set to the last 7 days,
     and even with explicit dates it SILENTLY truncates ranges much over a week (a
     30-day window measured ~30% order loss), so the slices must stay small.
     """
@@ -82,7 +82,8 @@ def sync_trendyol_listings(repo: Repo, progress: Callable[[str], None] | None = 
     for raw in client.iter_orders_extended(months_back=24, window_days=7):
         order_count += 1
         if progress and order_count % 200 == 0:
-            progress(f"{order_count} comenzi parcurse, {len(seen)} anunțuri găsite până acum…")
+            progress(f"{order_count} comenzi parcurse, {len(seen)} anunțuri găsite până acum…\n"
+                     "Pot apărea pauze de până la un minut (limita Trendyol).")
         for line in _raw_order_lines(raw):
             key = str(line.get("productCode") or line.get("contentId") or line.get("sku") or line.get("stockCode") or "").strip()
             if not key or key in seen:

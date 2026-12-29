@@ -1,5 +1,6 @@
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
+from src.api._retry import give_up
 from src.services.invoicing import (
     auto_create_local_invoices,
     auto_notify_trendyol_pending,
@@ -25,12 +26,14 @@ class OrderPoller(QObject):
         self._worker: _FetchWorker | None = None
 
     def start(self) -> None:
+        give_up.clear()
         interval_ms = max(60, self.repo.poll_seconds()) * 1000
         self._timer.start(interval_ms)
         self._tick()
 
     def stop(self) -> None:
         self._timer.stop()
+        give_up.set()
         self._cleanup_worker()
 
     def restart(self) -> None:

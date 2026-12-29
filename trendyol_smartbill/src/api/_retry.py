@@ -1,6 +1,6 @@
 """Tiny retry/backoff helper for HTTP calls. No external deps."""
 import logging
-import time
+import threading
 from typing import Callable, TypeVar
 
 import requests
@@ -9,6 +9,9 @@ T = TypeVar("T")
 
 # Status codes we'll retry: throttling and transient server errors.
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+# While this is set, nobody waits for another attempt: the app is closing.
+give_up = threading.Event()
 
 
 def with_retries(
@@ -19,6 +22,7 @@ def with_retries(
     max_delay: float = 8.0,
     retry_status: frozenset[int] = RETRY_STATUS,
     max_retry_after: float | None = None,
+    throttle_delay: float = 0.0,
     logger: logging.Logger | None = None,
     op: str = "HTTP",
 ) -> T:
@@ -29,6 +33,7 @@ def with_retries(
 
     For HTTP retries we honour the Retry-After header if Trendyol/SmartBill sends one; when
     it asks for more than `max_retry_after` seconds, the response is returned right away.
+    Without that header, a 429 is given at least `throttle_delay` seconds.
     """
     delay = base_delay
     last_exc: BaseException | None = None
@@ -44,7 +49,8 @@ def with_retries(
             if logger:
                 logger.warning("%s attempt %d/%d network error: %s — retrying in %.1fs",
                                op, attempt, attempts, e, sleep_for)
-            time.sleep(sleep_for)
+            if give_up.wait(sleep_for):
+                raise
             delay = min(delay * 2, max_delay)
             continue
 
@@ -55,11 +61,15 @@ def with_retries(
             retry_after = _parse_retry_after(result.headers.get("Retry-After"))
             if retry_after and max_retry_after is not None and retry_after > max_retry_after:
                 return result
-            sleep_for = retry_after if retry_after is not None else delay
+            if retry_after is not None:
+                sleep_for = retry_after
+            else:
+                sleep_for = max(delay, throttle_delay) if result.status_code == 429 else delay
             if logger:
                 logger.warning("%s attempt %d/%d -> %d, retrying in %.1fs",
                                op, attempt, attempts, result.status_code, sleep_for)
-            time.sleep(sleep_for)
+            if give_up.wait(sleep_for):
+                return result
             delay = min(delay * 2, max_delay)
             continue
 

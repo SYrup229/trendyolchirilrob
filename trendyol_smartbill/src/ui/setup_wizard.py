@@ -230,9 +230,9 @@ class TrendyolPage(QWizardPage):
         form.addRow(t("API secret (Secret API)"), self.api_secret)
 
         hint = QLabel(
-            "Sfat: Trendyol International (RO/GR/BG) folosește prefixul <b>/integration/international</b>. "
-            "Trendyol Turcia folosește <b>/integration</b>. Dacă primești eroarea 556 'Service Unavailable' "
-            "de la Cloudflare, ai nimerit tenant-ul greșit — verifică să ai <b>/international</b> în URL."
+            "Adresa pentru Trendyol International (RO/GR/BG) este <b>https://apigw.trendyol.com/integration</b>, "
+            "fără /international la sfârșit. Cheia API și secretul se copiază din contul Trendyol, cu butoanele "
+            "de copiere de acolo; „Token” nu este necesar."
         )
         hint.setWordWrap(True)
         hint.setObjectName("subtitle")
